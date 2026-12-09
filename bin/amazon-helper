@@ -1,0 +1,570 @@
+#!/usr/bin/env python3
+"""Amazon UK delivery tracker helper for the qs-amazon-deliveries Omarchy plugin.
+
+The bar widget runs this program and reads one JSON object from its stdout.
+It reads the status emails Amazon sends ("Ordered:", "Dispatched:",
+"Out for delivery:", "Delivered:") from an IMAP mailbox and works out where
+each parcel is.
+
+It never changes the mailbox: the folder is opened read-only (EXAMINE) and
+messages are fetched with BODY.PEEK[], which leaves them unread.
+
+Commands
+  status --email E                       whether a password is stored
+  fetch --email E [--host H] [--days N]  read the mailbox, print and cache parcels
+  cached                                 the last cached fetch, without the network
+
+Every command prints a JSON object with "ok": true, or "ok": false plus
+"error" (a stable code) and "message" (a sentence for people).
+
+Python standard library only. The mailbox password is read from the desktop
+keyring through secret-tool (libsecret):
+  secret-tool store --label="qs-amazon-deliveries" service qs-amazon-deliveries account <email>
+"""
+
+import argparse
+import datetime as dt
+import email
+import email.policy
+import email.utils
+import fcntl
+import html.parser
+import imaplib
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import urllib.parse
+from zoneinfo import ZoneInfo
+
+APP = "qs-amazon-deliveries"
+
+STAGE_PREFIXES = [
+    ("Ordered:", "ordered"),
+    ("Dispatched:", "dispatched"),
+    ("Out for delivery:", "out_for_delivery"),
+    ("Delivered:", "delivered"),
+]
+ORDER_RE = re.compile(r"\d{3}-\d{7}-\d{7}")
+# Bidirectional marks Amazon's HTML puts in front of the order number.
+BIDI_RE = re.compile("[‎‏‪-‮⁦-⁩]")
+# "Arriving tomorrow", "Delivered today"; not the bare "Delivered" step label.
+ARRIVAL_RE = re.compile(r"^(Arriving|Delivered)\s+\S")
+LINK_LABELS = ("Track package", "View or edit order")
+LONDON = ZoneInfo("Europe/London")
+WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+DAY_MONTH = r"(\d{1,2})\s+([A-Za-z]{3,9})"
+TIME = r"(\d{1,2})(?::(\d{2}))?\s*([ap]m)"
+
+
+# ---------------------------------------------------------------- parsing
+
+class _TextOfHtml(html.parser.HTMLParser):
+    """Visible text of an HTML body, one line per block, plus link targets
+    printed on the line after their text (the shape of the plain part)."""
+
+    BLOCKS = {"p", "div", "tr", "td", "br", "h1", "h2", "h3", "li", "table"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+        self.skip = 0
+        self.href = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("style", "script", "head"):
+            self.skip += 1
+        if tag in self.BLOCKS:
+            self.parts.append("\n")
+        if tag == "a":
+            self.href = dict(attrs).get("href")
+
+    def handle_endtag(self, tag):
+        if tag in ("style", "script", "head") and self.skip:
+            self.skip -= 1
+        if tag == "a" and self.href:
+            self.parts.append("\n" + _unwrap_redirect(self.href) + "\n")
+            self.href = None
+        if tag in self.BLOCKS:
+            self.parts.append("\n")
+
+    def handle_data(self, data):
+        if not self.skip:
+            self.parts.append(data)
+
+    def text(self):
+        return "".join(self.parts)
+
+
+def _unwrap_redirect(url):
+    """Amazon's HTML wraps links in /gp/r.html?...&U=<real url>."""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.path.endswith("/gp/r.html"):
+        target = urllib.parse.parse_qs(parsed.query).get("U")
+        if target:
+            return target[0]
+    return url
+
+
+def _body_text(msg):
+    part = msg.get_body(("plain",))
+    if part is not None:
+        return part.get_content()
+    part = msg.get_body(("html",))
+    if part is None:
+        return ""
+    parser = _TextOfHtml()
+    parser.feed(part.get_content())
+    return parser.text()
+
+
+def _stage_and_title(subject):
+    for prefix, stage in STAGE_PREFIXES:
+        if subject.startswith(prefix):
+            title = subject[len(prefix):].strip()
+            title = title.replace("‘", "").replace("’", "").strip()
+            return stage, title
+    return None, ""
+
+
+def _is_amazon(sender):
+    address = email.utils.parseaddr(sender or "")[1].lower()
+    return address.endswith("@amazon.co.uk")
+
+
+def parse_message(raw):
+    """One Amazon status email as a dict, or None if it isn't one."""
+    try:
+        msg = email.message_from_bytes(raw, policy=email.policy.default)
+        subject = " ".join(str(msg.get("Subject", "")).split())
+        stage, title = _stage_and_title(subject)
+        if not stage or not _is_amazon(str(msg.get("From", ""))):
+            return None
+        sent = email.utils.parsedate_to_datetime(str(msg.get("Date")))
+        if sent.tzinfo is None:  # "-0000": time is UTC, zone unknown
+            sent = sent.replace(tzinfo=dt.timezone.utc)
+        text = BIDI_RE.sub("", _body_text(msg))
+    except Exception:
+        return None
+
+    lines = [line.strip() for line in text.splitlines()]
+    lines = [line for line in lines if line]
+
+    order = ""
+    for i, line in enumerate(lines):
+        if line.startswith("Order #"):
+            found = ORDER_RE.search(" ".join(lines[i:i + 2]))
+            if found:
+                order = found.group(0)
+                break
+    if not order:
+        return None
+
+    url = ""
+    for i, line in enumerate(lines[:-1]):
+        if line in LINK_LABELS and lines[i + 1].startswith("http"):
+            url = lines[i + 1]
+            break
+
+    arrival = next((l for l in lines if ARRIVAL_RE.match(l)), "")
+    full_title = next((l[2:].strip() for l in lines if l.startswith("* ")), "")
+    shipment = urllib.parse.parse_qs(urllib.parse.urlparse(url).query).get("shipmentId", [""])[0]
+
+    return {
+        "stage": stage,
+        "title": title,
+        "fullTitle": full_title,
+        "order": order,
+        "shipment": shipment,
+        "sent": sent,
+        "arrival": arrival,
+        "url": url,
+    }
+
+
+# ---------------------------------------------------------------- dates
+
+def _month(name):
+    name = name[:3].lower()
+    return MONTHS.index(name) + 1 if name in MONTHS else 0
+
+
+def _day_month(day, month_name, base):
+    """A day and month with no year: the occurrence nearest after `base`,
+    allowing a week of lateness (a parcel promised for a date just gone)."""
+    month = _month(month_name)
+    if not month:
+        return None
+    try:
+        when = dt.date(base.year, month, int(day))
+        if when < base - dt.timedelta(days=7):
+            when = dt.date(base.year + 1, month, int(day))
+    except ValueError:
+        return None
+    return when
+
+
+def _clock(hour, minute, half):
+    hour = int(hour) % 12 + (12 if half.lower() == "pm" else 0)
+    return "%02d:%02d" % (hour, int(minute or 0))
+
+
+def resolve_arrival(phrase, sent):
+    """'Arriving tomorrow' and friends, as dates relative to when the email
+    was sent (in UK time)."""
+    out = {"date": "", "dateEnd": "", "window": ""}
+    m = re.match(r"^(?:Arriving|Delivered)\s+(.*)$", (phrase or "").strip(), re.I)
+    if not m:
+        return out
+    rest = m.group(1).strip()
+    base = sent.astimezone(LONDON).date()
+
+    window = re.search(TIME + r"\s*[-\u2013]\s*" + TIME, rest, re.I)
+    if window:
+        g = window.groups()
+        out["window"] = _clock(*g[0:3]) + "\u2013" + _clock(*g[3:6])
+        rest = rest[:window.start()].strip()
+
+    low = rest.lower()
+    date = end = None
+    if low.startswith("today"):
+        date = base
+    elif low.startswith("tomorrow"):
+        date = base + dt.timedelta(days=1)
+    elif low.split(" ")[0] in WEEKDAYS:
+        target = WEEKDAYS.index(low.split(" ")[0])
+        date = base + dt.timedelta(days=(target - base.weekday()) % 7)
+    else:
+        rng = re.match(DAY_MONTH + r"\s*[-\u2013]\s*" + DAY_MONTH, rest)
+        one = re.match(DAY_MONTH, rest)
+        if rng:
+            date = _day_month(rng.group(1), rng.group(2), base)
+            end = _day_month(rng.group(3), rng.group(4), date or base)
+        elif one:
+            date = _day_month(one.group(1), one.group(2), base)
+
+    if date:
+        out["date"] = date.isoformat()
+    if date and end:
+        out["dateEnd"] = end.isoformat()
+    return out
+
+
+# ---------------------------------------------------------------- parcels
+
+STAGE_RANK = {"ordered": 0, "dispatched": 1, "out_for_delivery": 2, "delivered": 3}
+DISPLAY_ORDER = {"out_for_delivery": 0, "dispatched": 1, "ordered": 2, "delivered": 3}
+DELIVERED_KEEP = dt.timedelta(hours=24)
+FORGET_AFTER = dt.timedelta(days=30)
+# A parcel this far past its expected day, with no newer email, has most
+# likely been cancelled, refunded or delivered without word: stop counting it.
+LATE_GRACE = dt.timedelta(days=3)
+ORDER_PAGE = "https://www.amazon.co.uk/your-orders/order-details?orderID="
+
+
+def _parcel(key, items, now, shipped_orders):
+    """One parcel from its emails, or None when it shouldn't be shown."""
+    order, shipment = key.split("|", 1)
+    if not shipment and order in shipped_orders:
+        return None  # the order's real parcels stand in for it now
+    by_time = sorted(items, key=lambda m: m["sent"])
+    latest = max(by_time, key=lambda m: (STAGE_RANK[m["stage"]], m["sent"]))
+    last_email = by_time[-1]["sent"]
+    if now - last_email > FORGET_AFTER:
+        return None
+    delivered_at = latest["sent"] if latest["stage"] == "delivered" else None
+    if delivered_at and now - delivered_at > DELIVERED_KEEP:
+        return None
+    when = resolve_arrival(latest["arrival"], latest["sent"])
+    due = when["dateEnd"] or when["date"]
+    if not delivered_at and due and dt.date.fromisoformat(due) + LATE_GRACE < now.astimezone(LONDON).date():
+        return None
+    url = next((m["url"] for m in reversed(by_time) if m["url"]), "") or ORDER_PAGE + order
+    return {
+        "key": key,
+        "stage": latest["stage"],
+        "title": latest["title"],
+        "fullTitle": next((m["fullTitle"] for m in reversed(by_time) if m["fullTitle"]), ""),
+        "order": order,
+        "date": when["date"],
+        "dateEnd": when["dateEnd"],
+        "window": when["window"],
+        "deliveredAt": delivered_at.isoformat() if delivered_at else "",
+        "url": url,
+        "lastEmailAt": last_email.isoformat(),
+    }
+
+
+def build_parcels(messages, now):
+    """Status emails merged into one entry per parcel, newest state each."""
+    groups = {}
+    for m in messages:
+        if m:
+            groups.setdefault(m["order"] + "|" + m["shipment"], []).append(m)
+
+    shipped_orders = {key.split("|")[0] for key in groups if not key.endswith("|")}
+    parcels = []
+    for key, items in groups.items():
+        try:
+            parcel = _parcel(key, items, now, shipped_orders)
+        except Exception:
+            continue  # one odd email never hides the other parcels
+        if parcel:
+            parcels.append(parcel)
+
+    parcels.sort(key=lambda p: (DISPLAY_ORDER[p["stage"]], p["date"] == "", p["date"]))
+    return parcels
+
+
+# ---------------------------------------------------------------- mailbox
+
+DEFAULT_HOST = "imap.ionos.co.uk"
+IMAP_TIMEOUT = 30
+BATCH = 50
+
+
+class Failure(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def _now():
+    return dt.datetime.now(LONDON)
+
+
+def _secret_tool():
+    return shutil.which("secret-tool")
+
+
+def read_password(account):
+    """The mailbox password from the desktop keyring, or None if none is
+    stored. A keyring that can't be reached (locked, not running yet, the
+    unlock prompt left open) raises Failure("keyring_unavailable")."""
+    tool = _secret_tool()
+    if not tool:
+        raise Failure("keyring_unavailable", "secret-tool isn't installed, so the keyring can't be read.")
+    try:
+        out = subprocess.run([tool, "lookup", "service", APP, "account", account],
+                             capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as err:
+        raise Failure("keyring_unavailable", "The keyring didn't answer. Is it unlocked?") from err
+    password = out.stdout.rstrip("\n")
+    if out.returncode == 0 and password:
+        return password
+    if out.stderr.strip():
+        raise Failure("keyring_unavailable", "The keyring couldn't be read. Is it unlocked?")
+    return None
+
+
+def connect(host):
+    return imaplib.IMAP4_SSL(host, 993, timeout=IMAP_TIMEOUT)
+
+
+def _imap_date(day):
+    return "%02d-%s-%d" % (day.day, MONTHS[day.month - 1].capitalize(), day.year)
+
+
+def _batches(ids):
+    for start in range(0, len(ids), BATCH):
+        yield b",".join(ids[start:start + BATCH])
+
+
+def _status_ids(imap, ids):
+    """Of the Amazon emails, the ones whose subject is a delivery status,
+    judged from headers only so marketing mail is never downloaded."""
+    keep = []
+    for chunk in _batches(ids):
+        status, data = imap.fetch(chunk, "(BODY.PEEK[HEADER.FIELDS (SUBJECT FROM DATE)])")
+        if status != "OK":
+            continue
+        for item in data:
+            if not (isinstance(item, tuple) and len(item) > 1):
+                continue
+            seq = item[0].split(b" ", 1)[0]
+            headers = email.message_from_bytes(item[1], policy=email.policy.default)
+            subject = " ".join(str(headers.get("Subject", "")).split())
+            if _stage_and_title(subject)[0]:
+                keep.append(seq)
+    return keep
+
+
+def _fetch_raw(imap, ids):
+    """Raw bytes of each message, read with BODY.PEEK[] so nothing is marked read."""
+    raws = []
+    for chunk in _batches(ids):
+        status, data = imap.fetch(chunk, "(BODY.PEEK[])")
+        if status != "OK":
+            continue
+        raws.extend(item[1] for item in data if isinstance(item, tuple) and len(item) > 1)
+    return raws
+
+
+def read_mailbox(account, host, days):
+    password = read_password(account)
+    if not password:
+        raise Failure("no_password", "No mailbox password stored. Run the secret-tool command in the README.")
+    try:
+        imap = connect(host)
+    except (OSError, socket.timeout) as err:
+        raise Failure("offline", "Couldn't reach %s." % host) from err
+    try:
+        try:
+            imap.login(account, password)
+        except imaplib.IMAP4.error as err:
+            raise Failure("login_failed", "The mail server refused the login for %s." % account) from err
+        status, _ = imap.select("INBOX", readonly=True)
+        if status != "OK":
+            raise Failure("internal", "Couldn't open the inbox.")
+        since = (_now().date() - dt.timedelta(days=days))
+        status, data = imap.search(None, "SINCE", _imap_date(since), "FROM", '"amazon.co.uk"')
+        ids = data[0].split() if status == "OK" and data and data[0] else []
+        return _fetch_raw(imap, _status_ids(imap, ids))
+    except (OSError, socket.timeout) as err:
+        raise Failure("offline", "Lost the connection to %s." % host) from err
+    except imaplib.IMAP4.error as err:
+        raise Failure("internal", "The mail server gave an unexpected answer.") from err
+    finally:
+        try:
+            imap.logout()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------- cache
+
+def _cache_path():
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+    return os.path.join(base, APP, "last.json")
+
+
+def write_cache(answer):
+    path = _cache_path()
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".last-")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(answer, f)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except Exception:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def read_cache():
+    try:
+        with open(_cache_path()) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+# ---------------------------------------------------------------- commands
+
+def _error(code, message):
+    return {"ok": False, "error": code, "message": message}
+
+
+def cmd_status(args):
+    if not args.email:
+        return _error("no_email", "Set your email address in the widget's settings.")
+    try:
+        state = "ready" if read_password(args.email) else "no_password"
+    except Failure as f:
+        return _error(f.code, f.message)
+    return {"ok": True, "state": state, "account": args.email}
+
+
+def _fresh_cache(account, max_age):
+    cached = read_cache()
+    if not cached or cached.get("account") != account or max_age <= 0:
+        return None
+    try:
+        age = (_now() - dt.datetime.fromisoformat(cached["updated"])).total_seconds()
+    except (KeyError, ValueError, TypeError):
+        return None
+    return cached if 0 <= age < max_age else None
+
+
+def cmd_fetch(args):
+    if not args.email:
+        return _error("no_email", "Set your email address in the widget's settings.")
+    # One bar per monitor runs this; the lock makes the others wait and then
+    # answer from the cache the first one just wrote.
+    lock_path = _cache_path() + ".lock"
+    os.makedirs(os.path.dirname(lock_path), mode=0o700, exist_ok=True)
+    with open(lock_path, "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        cached = _fresh_cache(args.email, args.max_age)
+        if cached:
+            return cached
+        return _fetch_now(args)
+
+
+def _fetch_now(args):
+    try:
+        raws = read_mailbox(args.email, args.host, args.days)
+    except Failure as f:
+        return _error(f.code, f.message)
+    parcels = build_parcels([parse_message(raw) for raw in raws], _now())
+    answer = {"ok": True, "updated": _now().isoformat(), "account": args.email, "parcels": parcels}
+    try:
+        write_cache(answer)
+    except OSError:
+        pass
+    return answer
+
+
+def cmd_cached(args):
+    answer = read_cache()
+    if not answer:
+        return _error("no_cache", "Nothing fetched yet.")
+    answer["stale"] = True
+    return answer
+
+
+class _QuietParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise SystemExit(2)
+
+
+def run(argv):
+    parser = _QuietParser(prog="amazon-helper", add_help=False)
+    sub = parser.add_subparsers(dest="command")
+    for name in ("status", "fetch"):
+        p = sub.add_parser(name, add_help=False)
+        p.error = parser.error
+        p.add_argument("--email", default="")
+        if name == "fetch":
+            p.add_argument("--host", default=DEFAULT_HOST)
+            p.add_argument("--days", type=int, default=30)
+            p.add_argument("--max-age", type=int, default=0)
+    sub.add_parser("cached", add_help=False).error = parser.error
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit:
+        return _error("usage", "Commands: status, fetch, cached.")
+    handlers = {"status": cmd_status, "fetch": cmd_fetch, "cached": cmd_cached}
+    if args.command not in handlers:
+        return _error("usage", "Commands: status, fetch, cached.")
+    try:
+        return handlers[args.command](args)
+    except Exception:
+        return _error("internal", "Something went wrong reading your deliveries.")
+
+
+def main():
+    print(json.dumps(run(sys.argv[1:])))
+    sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()

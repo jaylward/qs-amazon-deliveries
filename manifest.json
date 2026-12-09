@@ -1,0 +1,66 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.jaylward.qs-amazon-deliveries",
+  "name": "Amazon Deliveries",
+  "version": "1.0.0",
+  "author": "John Aylward",
+  "license": "MIT",
+  "description": "Your Amazon UK parcels on their way, read from your order emails. Read-only.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Amazon Deliveries",
+    "description": "A parcel icon with how many Amazon parcels are on the way; click for the list, grouped by stage.",
+    "category": "Utilities",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "email": "",
+      "imapHost": "imap.ionos.co.uk",
+      "refreshMinutes": 15,
+      "lookbackDays": 30
+    },
+    "schema": [
+      {
+        "key": "email",
+        "type": "string",
+        "label": "Email address",
+        "description": "The mailbox your Amazon emails go to. Its password is read from the keyring (see the README).",
+        "defaultValue": ""
+      },
+      {
+        "key": "imapHost",
+        "type": "string",
+        "label": "IMAP server",
+        "description": "Your mail provider's IMAP server. Port 993 with SSL is used.",
+        "defaultValue": "imap.ionos.co.uk"
+      },
+      {
+        "key": "refreshMinutes",
+        "type": "integer",
+        "label": "Check every (minutes)",
+        "description": "How often to read the mailbox in the background. Opening the list also checks.",
+        "min": 5,
+        "max": 120,
+        "step": 1,
+        "defaultValue": 15
+      },
+      {
+        "key": "lookbackDays",
+        "type": "integer",
+        "label": "Look back (days)",
+        "description": "How far back to read Amazon emails.",
+        "min": 7,
+        "max": 90,
+        "step": 1,
+        "defaultValue": 30
+      }
+    ]
+  },
+  "homepage": "https://github.com/jaylward/qs-amazon-deliveries",
+  "repository": "https://github.com/jaylward/qs-amazon-deliveries"
+}
