@@ -321,6 +321,75 @@ def build_parcels(messages, now):
     return parcels
 
 
+# ---------------------------------------------------------------- notifications
+
+NOTIFY_STAGES = ("dispatched", "out_for_delivery", "delivered")  # never "ordered"
+STAGE_NAMES = {"dispatched": "Dispatched", "out_for_delivery": "Out for delivery", "delivered": "Delivered"}
+COMBINE_OVER = 3
+ORDER_HISTORY = "https://www.amazon.co.uk/gp/css/order-history"
+
+
+def stage_changes(before, after):
+    """Parcels that reached a notifiable stage since the last check. A parcel
+    seen for the first time counts if it is already past Ordered (an order
+    splitting into its real parcels shows up this way)."""
+    old = {p.get("key"): p.get("stage") for p in before}
+    changes = []
+    for p in after:
+        stage = p["stage"]
+        if stage not in NOTIFY_STAGES:
+            continue
+        was = old.get(p["key"])
+        if was is None or STAGE_RANK.get(was, -1) < STAGE_RANK[stage]:
+            changes.append(p)
+    return changes
+
+
+def _when_text(p):
+    today = _now().astimezone(LONDON).date()
+    if p["stage"] == "delivered" and p.get("deliveredAt"):
+        return "delivered at " + dt.datetime.fromisoformat(p["deliveredAt"]).astimezone(LONDON).strftime("%H:%M")
+    day = dt.date.fromisoformat(p["date"]) if p.get("date") else None
+    def name(d):
+        if d == today:
+            return "today"
+        if d == today + dt.timedelta(days=1):
+            return "tomorrow"
+        return "%s %d %s" % (d.strftime("%a"), d.day, d.strftime("%b"))
+    if p.get("window"):
+        return (name(day) + " " if day else "") + p["window"]
+    if not day:
+        return ""
+    if p.get("dateEnd"):
+        end = dt.date.fromisoformat(p["dateEnd"])
+        return "arriving %d\u2013%d %s" % (day.day, end.day, end.strftime("%b"))
+    return "arriving " + name(day)
+
+
+def _notify(summary, body, url):
+    """A desktop notification; clicking it opens `url`. Runs detached so the
+    helper never waits for the click."""
+    script = ('a=$(notify-send -a "Amazon Deliveries" -i package-x-generic -A default=Open "$1" "$2"); '
+              '[ "$a" = default ] && exec xdg-open "$3"')
+    subprocess.Popen(["sh", "-c", script, "sh", summary, body, url],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def notify_changes(changes):
+    if not changes:
+        return
+    if len(changes) > COMBINE_OVER:
+        lines = ["%s: %s" % (STAGE_NAMES[p["stage"]], p["title"]) for p in changes]
+        _notify("%d Amazon parcel updates" % len(changes), "\n".join(lines), ORDER_HISTORY)
+        return
+    for p in changes:
+        when = _when_text(p)
+        body = p["title"] + (" \u00b7 " + when if when else "")
+        url = p["url"] if p["url"].startswith("https://www.amazon.co.uk/") else ORDER_HISTORY
+        _notify(STAGE_NAMES[p["stage"]], body, url)
+
+
 # ---------------------------------------------------------------- mailbox
 
 DEFAULT_HOST = "imap.ionos.co.uk"
@@ -516,6 +585,13 @@ def _fetch_now(args):
         return _error(f.code, f.message)
     parcels = build_parcels([parse_message(raw) for raw in raws], _now())
     answer = {"ok": True, "updated": _now().isoformat(), "account": args.email, "parcels": parcels}
+    if args.notify:
+        previous = read_cache()
+        if previous and previous.get("account") == args.email:
+            try:
+                notify_changes(stage_changes(previous.get("parcels") or [], parcels))
+            except Exception:
+                pass  # a notification problem never costs the list
     try:
         write_cache(answer)
     except OSError:
@@ -547,6 +623,7 @@ def run(argv):
             p.add_argument("--host", default=DEFAULT_HOST)
             p.add_argument("--days", type=int, default=30)
             p.add_argument("--max-age", type=int, default=0)
+            p.add_argument("--notify", action="store_true")
     sub.add_parser("cached", add_help=False).error = parser.error
     try:
         args = parser.parse_args(argv)

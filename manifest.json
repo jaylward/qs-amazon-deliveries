@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.jaylward.qs-amazon-deliveries",
   "name": "Amazon Deliveries",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "John Aylward",
   "license": "MIT",
   "description": "Your Amazon UK parcels on their way, read from your order emails. Read-only.",
@@ -22,7 +22,8 @@
       "email": "",
       "imapHost": "imap.ionos.co.uk",
       "refreshMinutes": 15,
-      "lookbackDays": 30
+      "lookbackDays": 30,
+      "notify": true
     },
     "schema": [
       {
@@ -58,6 +59,13 @@
         "max": 90,
         "step": 1,
         "defaultValue": 30
+      },
+      {
+        "key": "notify",
+        "type": "boolean",
+        "label": "Notify on updates",
+        "description": "A desktop notification when a parcel is dispatched, out for delivery or delivered.",
+        "defaultValue": true
       }
     ]
   },

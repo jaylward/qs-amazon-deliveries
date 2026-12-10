@@ -13,6 +13,7 @@ Item {
   property string imapHost: "imap.ionos.co.uk"
   property int refreshMinutes: 15
   property int lookbackDays: 30
+  property bool notify: true
 
   // "loading" | "no_email" | "no_password" | "ready" | "error"
   property string status: "loading"
@@ -68,7 +69,8 @@ Item {
     if (fetchProc.running) return
     if (root.email === "") { root.status = "no_email"; return }
     fetchProc.command = root.helper(["fetch", "--email", root.email, "--host", root.imapHost,
-      "--days", String(root.lookbackDays), "--max-age", String(maxAgeSec === undefined ? 0 : maxAgeSec)])
+      "--days", String(root.lookbackDays), "--max-age", String(maxAgeSec === undefined ? 0 : maxAgeSec)]
+      .concat(root.notify ? ["--notify"] : []))
     fetchProc.running = true
   }
 

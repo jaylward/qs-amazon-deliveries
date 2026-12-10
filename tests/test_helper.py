@@ -478,5 +478,94 @@ class Keyring(unittest.TestCase):
         self.assertEqual(status["error"], "keyring_unavailable")
 
 
+class Notifications(unittest.TestCase):
+    """Stage changes since the last check become one desktop notification
+    each (several at once: one combined). Ordered never notifies."""
+
+    def setUp(self):
+        self.h = load_helper(tempfile.mkdtemp())
+        self.clock = [london(2026, 12, 9, 9)]
+        self.h._now = lambda: self.clock[0]
+        self.h.read_password = lambda account: "pw"
+        self.sent = []
+        self.h._notify = lambda summary, body, url: self.sent.append((summary, body, url))
+        self.inbox = []
+        self.h.connect = lambda host: FakeIMAP(list(self.inbox))
+
+    def check(self, *names, notify=True, account="customer@example.com", at=None):
+        if at:
+            self.clock[0] = at
+        self.inbox = [fixture(n) if isinstance(n, str) else n for n in names]
+        args = ["fetch", "--email", account] + (["--notify"] if notify else [])
+        return self.h.run(args)
+
+    def test_first_check_is_quiet(self):
+        self.check("ordered", "dispatched")
+        self.assertEqual(self.sent, [])
+
+    def test_dispatched_notifies(self):
+        self.check("ordered", at=london(2026, 12, 9, 18))
+        self.check("ordered", "dispatched", at=london(2026, 12, 9, 19))
+        self.assertEqual(len(self.sent), 1)
+        summary, body, url = self.sent[0]
+        self.assertEqual(summary, "Dispatched")
+        self.assertEqual(body, "Zayejod Silicone Shower... \u00b7 arriving tomorrow")
+        self.assertTrue(url.startswith("https://www.amazon.co.uk/"))
+
+    def test_out_for_delivery_and_delivered_notify(self):
+        at = london(2026, 11, 30, 9)
+        self.check(rewrite(fixture("out_for_delivery"), subject="Dispatched: \u2018Status 6-Inch White Bayonet...\u2019"), at=at)
+        self.check("out_for_delivery", at=london(2026, 11, 30, 11))
+        self.check("out_for_delivery", "delivered", at=london(2026, 11, 30, 15))
+        self.assertEqual([s[0] for s in self.sent], ["Out for delivery", "Delivered"])
+        self.assertIn("13:15\u201316:15", self.sent[0][1])
+        self.assertIn("delivered at 14:31", self.sent[1][1])
+
+    def test_new_order_is_quiet(self):
+        self.check("dispatched", at=london(2026, 12, 9, 18))
+        self.check("dispatched", "ordered", at=london(2026, 12, 9, 19))
+        self.assertEqual(self.sent, [])
+
+    def test_unchanged_is_quiet(self):
+        self.check("ordered", "dispatched")
+        self.check("ordered", "dispatched")
+        self.assertEqual(self.sent, [])
+
+    def test_setting_off_is_quiet(self):
+        self.check("ordered", at=london(2026, 12, 9, 18))
+        self.check("ordered", "dispatched", notify=False, at=london(2026, 12, 9, 19))
+        self.assertEqual(self.sent, [])
+
+    def test_other_account_is_quiet(self):
+        self.check("ordered", account="someone@example.com", at=london(2026, 12, 9, 18))
+        self.check("ordered", "dispatched", at=london(2026, 12, 9, 19))
+        self.assertEqual(self.sent, [])
+
+    def test_answer_from_cache_is_quiet(self):
+        self.check("ordered", at=london(2026, 12, 9, 18))
+        self.check("ordered", "dispatched", at=london(2026, 12, 9, 19))
+        self.h.run(["fetch", "--email", "customer@example.com", "--notify", "--max-age", "600"])
+        self.assertEqual(len(self.sent), 1)
+
+    def test_many_changes_combine(self):
+        base = fixture("dispatched")
+        def parcel(i, stage):
+            raw = base.replace(b"202-2222222-2222222", ("202-2222222-000000%d" % i).encode())
+            raw = raw.replace(b"SHIPAAAA1", ("SHIPAAAA%d" % i).encode())
+            return raw if stage == "dispatched" else rewrite(raw, subject="Ordered: \u2018Item %d\u2019" % i)
+        self.check(*[parcel(i, "ordered") for i in range(4)], at=london(2026, 12, 9, 18))
+        self.check(*[parcel(i, "dispatched") for i in range(4)], at=london(2026, 12, 9, 19))
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.sent[0][0], "4 Amazon parcel updates")
+
+    def test_notify_failure_does_not_break_fetch(self):
+        def boom(*a):
+            raise OSError("no notify-send")
+        self.h._notify = boom
+        self.check("ordered", at=london(2026, 12, 9, 18))
+        answer = self.check("ordered", "dispatched", at=london(2026, 12, 9, 19))
+        self.assertTrue(answer["ok"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

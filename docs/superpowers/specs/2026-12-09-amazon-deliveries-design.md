@@ -16,7 +16,6 @@ An Omarchy bar plugin that shows Amazon parcels on their way, so John can see at
 ## Non-goals
 
 - Couriers or shops other than Amazon UK.
-- Notifications or pop-ups. This is a glance-at-the-bar plugin only.
 - Cancelling, returning or otherwise acting on orders.
 
 ## Anti-goals (failure even if it "works")
@@ -97,3 +96,13 @@ Notes:
 - Icon choice and styling: follow the active Omarchy theme.
 - Parsing robustness: prefer the HTML body, fall back to plain text, and use regexes tested against the three sample emails. Unknown formats are skipped quietly, not crashed on.
 - Orders split into several parcels: the order + title key handles the common case. Perfect handling isn't required.
+
+## Addendum, 10 Dec 2026: notifications (v1.1.0)
+
+- John: a desktop notification for every stage change except Ordered (so Dispatched, Out for delivery, Delivered).
+- Claude's calls (correctable):
+  - The helper compares each real mailbox check with the previous cached list, inside the existing lock, so several monitors still send one notification.
+  - Nothing is sent on the first check, after an email change, or when the answer comes from the cache.
+  - More than 3 changes at once are combined into one notification.
+  - Clicking a notification opens the tracking page (`notify-send -A`, run detached).
+  - A "Notify on updates" setting, on by default.

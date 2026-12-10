@@ -20,6 +20,7 @@ BarWidget {
     imapHost: String(root.setting("imapHost", "imap.ionos.co.uk"))
     refreshMinutes: Number(root.setting("refreshMinutes", 15))
     lookbackDays: Number(root.setting("lookbackDays", 30))
+    notify: root.setting("notify", true) !== false && String(root.setting("notify", true)) !== "false"
   }
 
   readonly property string tooltip: {

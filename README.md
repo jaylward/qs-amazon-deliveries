@@ -28,6 +28,9 @@ emails Amazon sends you and shows what's on its way.
   Amazon's tracking page.
 - **Read-only.** The mailbox is opened read-only and messages are read
   without being marked as read. Nothing is moved, flagged or deleted.
+- A desktop notification when a parcel is dispatched, out for delivery or
+  delivered. Click it to open the tracking page. If several parcels change at
+  once you get one combined notification, and nothing is sent for new orders.
 - Works offline: it keeps showing what it last found, dimmed, with a note.
 
 Keys while the list is open: `r` checks now, `Esc` closes. Right-clicking
@@ -43,8 +46,8 @@ omarchy plugin add https://github.com/jaylward/qs-amazon-deliveries --enable
 
 When it asks for a section, choose **right**.
 
-Requirements: `python3`, `secret-tool`, `xdg-open` and `wl-copy`. A stock
-Omarchy install already has all four.
+Requirements: `python3`, `secret-tool`, `xdg-open`, `wl-copy` and
+`notify-send`. A stock Omarchy install already has all five.
 
 ---
 
@@ -85,6 +88,10 @@ secret-tool clear service qs-amazon-deliveries account you@example.com
 | IMAP server | `imap.ionos.co.uk` | Port 993, SSL |
 | Check every (minutes) | 15 | Opening the list also checks |
 | Look back (days) | 30 | How far back to read Amazon emails |
+| Notify on updates | on | Dispatched, out for delivery and delivered |
+
+Turn notifications off from a terminal with
+`omarchy bar set io.github.jaylward.qs-amazon-deliveries notify false`.
 
 ---
 
@@ -112,6 +119,9 @@ library. Every time it checks, it:
    `~/.cache/qs-amazon-deliveries/last.json` (readable only by you). That
    copy is what the bar shows the moment it starts. With several monitors,
    only one bar asks the mail server, and the others read that copy.
+7. Compares the new list with that copy. Any parcel that has moved on to
+   Dispatched, Out for delivery or Delivered gets a notification. Nothing is
+   sent on the very first check, or after you change the email address.
 
 This only works with Amazon **UK** emails in English (`@amazon.co.uk`).
 
